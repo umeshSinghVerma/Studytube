@@ -316,19 +316,6 @@ Studytube/
 └── .env.example                    — documented env overrides (safe to commit)
 ```
 
----
-
-## 🎬 For hackathon judges
-
-See **[`DEMO.md`](./DEMO.md)** for:
-- 30-second elevator pitch
-- 2-minute demo script (step-by-step)
-- Judging-criteria talking points
-- Recording checklist
-- Pre-demo troubleshooting
-
----
-
 ## 📄 License
 
 Hackathon entry — all rights reserved during judging. Post-hackathon
