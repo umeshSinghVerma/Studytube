@@ -7,6 +7,9 @@ import { Card } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Play, FileText, Save, Plus, Clock, Grid, Maximize, ChevronLeft, ChevronRight, Loader2 } from "lucide-react"
 import { YouTubePlayer } from "./youtube-player"
+import { NotesStrip } from "./notes-strip"
+import { PDFDownloadButton } from "./pdf-download-button"
+import { useUser } from "@/components/providers/firebase-auth-provider"
 import { useToast } from "@/components/ui/use-toast"
 import { Input } from "@/components/ui/input"
 import Image from "next/image"
@@ -34,6 +37,12 @@ interface VideoSectionProps {
 }
 
 export function VideoSection({ screenshots, setScreenshots, videoId = "dpw9EHDh2bM", notesLoading, onPlayerReady, seekToTime }: VideoSectionProps) {
+  // Signed-in user — needed to scope the /videos Firestore query by
+  // `user_id`. Firestore security rules reject queries without a
+  // matching `where("user_id", "==", email)` even when the result
+  // would otherwise be readable.
+  const { user: signedInUser } = useUser()
+  const signedInEmail = signedInUser?.email
   const [mode, setMode] = useState<Mode>("video")
   const [notesView, setNotesView] = useState<NotesView>("grid")
   const [currentNoteIndex, setCurrentNoteIndex] = useState(0)
@@ -47,6 +56,94 @@ export function VideoSection({ screenshots, setScreenshots, videoId = "dpw9EHDh2
     currentTime: 0,
     isPlaying: false,
   })
+
+  // Real video metadata for the PDF cover.
+  //   - `videoTitle`   → used for the big headline on page 1
+  //   - `videoChannel` → "Playlist: X · DURATION" subtitle
+  //   - `videoDuration`→ right half of that subtitle
+  // We fetch the title from YouTube's oembed endpoint (unauthenticated,
+  // no key required) and the channel + duration from the shared
+  // `/videos/{sharedDocId}` Firestore doc the Android app pushes.
+  const [videoTitle, setVideoTitle] = useState<string>("")
+  const [videoChannel, setVideoChannel] = useState<string>("")
+
+  useEffect(() => {
+    if (!videoId) return
+    let cancelled = false
+    ;(async () => {
+      try {
+        const res = await fetch(
+          `https://www.youtube.com/oembed?url=https%3A//www.youtube.com/watch%3Fv%3D${videoId}&format=json`,
+        )
+        if (!res.ok) return
+        const j = (await res.json()) as { title?: string; author_name?: string }
+        if (!cancelled) {
+          if (j.title) setVideoTitle(j.title)
+          if (j.author_name) setVideoChannel(j.author_name)
+        }
+      } catch {
+        // Offline or blocked — no fallback title, PDF will use its
+        // own "Study Notes" default.
+      }
+    })()
+    return () => { cancelled = true }
+  }, [videoId])
+
+  // Pull the Android-pushed video metadata out of the shared
+  // `/videos/{sharedDocId}` document. Android stores
+  //   { title, channel: "Operating Systems (Neso Academy)",
+  //     duration: "14:37" }
+  // for the demo. Preferring Firestore over oembed keeps web + Android
+  // PDF covers byte-identical when Android has already synced; oembed
+  // stays as the fallback for freshly loaded videos.
+  const [firestoreMeta, setFirestoreMeta] = useState<{
+    channel?: string
+    duration?: string
+  }>({})
+  useEffect(() => {
+    if (!videoId || !signedInEmail) return
+    let cancelled = false
+    ;(async () => {
+      try {
+        const { getDb } = await import("@/lib/firebase/firestore")
+        const { collection, getDocs, query, where, limit } = await import(
+          "firebase/firestore"
+        )
+        const db = getDb()
+        // Scope by `user_id` because the Firestore rules on `/videos`
+        // require `resource.data.user_id == request.auth.token.email`
+        // and the query itself must declare that constraint — a
+        // bare `where("id", ...)` would get PERMISSION_DENIED.
+        const q = query(
+          collection(db, "videos"),
+          where("user_id", "==", signedInEmail),
+          where("id", "==", videoId),
+          limit(1),
+        )
+        const snap = await getDocs(q)
+        if (cancelled) return
+        const d = snap.docs[0]?.data() as
+          | { channel?: string; duration?: string }
+          | undefined
+        if (d) {
+          setFirestoreMeta({
+            channel: typeof d.channel === "string" ? d.channel : undefined,
+            duration: typeof d.duration === "string" ? d.duration : undefined,
+          })
+        }
+      } catch (err) {
+        // Silently fall back to oembed-only metadata.
+        console.warn("[VideoSection] /videos fetch failed", err)
+      }
+    })()
+    return () => { cancelled = true }
+  }, [videoId, signedInEmail])
+
+  // Compose the final subtitle the PDF cover should show.
+  // Prefer Firestore's richer label ("Operating Systems (Neso
+  // Academy)") over oembed's channel ("neso academy").
+  const effectiveChannel = firestoreMeta.channel || videoChannel
+  const effectiveDuration = firestoreMeta.duration || ""
 
   // Parse timestamp from URL
   const [urlTimestamp, setUrlTimestamp] = useState<number>(0)
@@ -327,6 +424,17 @@ export function VideoSection({ screenshots, setScreenshots, videoId = "dpw9EHDh2
                 <Plus className="w-4 h-4 mr-1" />
                 Add Note
               </Button>
+              {/* Download PDF — mirrors the extension's export button.
+                  Lives next to "Add Note" so both corpus-level actions
+                  stay on the left of the divider, with view-mode toggles
+                  (grid / full) on the right. */}
+              <PDFDownloadButton
+                screenshots={currentScreenshots}
+                videoId={videoId}
+                videoTitle={videoTitle || `Study Notes (${currentScreenshots.length})`}
+                channel={effectiveChannel}
+                duration={effectiveDuration}
+              />
               <div className="border-l border-border h-6 mx-2"></div>
               <Button
                 variant={notesView === "grid" ? "default" : "outline"}
@@ -385,20 +493,54 @@ export function VideoSection({ screenshots, setScreenshots, videoId = "dpw9EHDh2
       {/* Content Area */}
       <div className="flex-1 overflow-hidden">
         {mode === "video" ? (
-          <div className="h-full p-4">
-            <YouTubePlayer
-              videoId={videoId}
-              isVisible={mode === "video"}
-              onPlayerReady={(player) => {
-                setPlayerInstance(player)
-                if (onPlayerReady) {
-                  onPlayerReady(player)
-                }
-              }}
-              initialTime={urlTimestamp > 0 ? urlTimestamp : playerState.currentTime}
-              initialPlaying={playerState.isPlaying}
-              seekToTime={seekToTime}
-            />
+          // Two-row layout in the left pane:
+          //   Row 1: 16:9 video (fixed aspect) so it never swallows the
+          //          entire column height.
+          //   Row 2: Live transcript panel takes whatever vertical space
+          //          is left. Previously this was blank muted background.
+          //
+          // `min-h-0` is critical on the flex container: without it, flex
+          // children refuse to shrink below their content, which would
+          // hide the transcript panel on short viewports.
+          <div className="h-full p-4 flex flex-col gap-3 min-h-0">
+            <div className="w-full aspect-video shrink-0">
+              <YouTubePlayer
+                videoId={videoId}
+                isVisible={mode === "video"}
+                onPlayerReady={(player) => {
+                  setPlayerInstance(player)
+                  if (onPlayerReady) {
+                    onPlayerReady(player)
+                  }
+                }}
+                initialTime={urlTimestamp > 0 ? urlTimestamp : playerState.currentTime}
+                initialPlaying={playerState.isPlaying}
+                seekToTime={seekToTime}
+              />
+            </div>
+            {/* Notes strip — horizontally scrollable thumbnails of every
+                note captured for this video. Clicking a tile jumps into
+                the Notes tab with that specific note open in full view,
+                so the user flows: watch video → see thumbnail that caught
+                their eye → one click → full note with their description
+                + the edit textarea, ready to review or annotate. */}
+            <div className="flex-1 min-h-0">
+              <NotesStrip
+                screenshots={screenshots}
+                loading={notesLoading}
+                onOpenNote={(index) => {
+                  // 1. Point the Notes view at the right card.
+                  // 2. Force "full" (single-note) view instead of the
+                  //    grid, because the user explicitly asked for one
+                  //    note by clicking its thumbnail.
+                  // 3. Flip to Notes mode last so all the state is
+                  //    already set when the panel re-renders.
+                  setCurrentNoteIndex(index)
+                  setNotesView("full")
+                  handleModeSwitch("notes")
+                }}
+              />
+            </div>
           </div>
         ) : (
           <div className="h-full">

@@ -6,7 +6,7 @@ import { VideoSection } from "@/components/video-section"
 import { AIAssistant } from "@/components/ai-assistant"
 import { Header } from "@/components/header"
 import type { Screenshot } from "@/components/video-section"
-import { useUser } from "@civic/auth-web3/react"
+import { useUser } from "@/components/providers/firebase-auth-provider"
 import { getNotesByUserAndVideo } from "@/lib/get-notes"
 
 export default function LearnPage() {

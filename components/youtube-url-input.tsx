@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ArrowRight, AlertCircle } from "lucide-react"
 import { motion } from "framer-motion"
-import { useUser } from "@civic/auth-web3/react"
+import { useUser } from "@/components/providers/firebase-auth-provider"
 
 export function YouTubeUrlInput() {
   const [url, setUrl] = useState("")

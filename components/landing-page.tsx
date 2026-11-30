@@ -5,7 +5,7 @@ import { motion, useScroll, useTransform, AnimatePresence } from "framer-motion"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
-import { UserButton } from "@civic/auth-web3/react";
+import { UserButton } from "@/components/auth/user-button";
 
 import {
   Play,

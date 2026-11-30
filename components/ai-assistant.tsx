@@ -4,9 +4,9 @@ import { useState, useRef, useEffect } from "react"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { Card } from "@/components/ui/card"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useToast } from "@/components/ui/use-toast"
+import { cn } from "@/lib/utils"
 import ReactMarkdown from "react-markdown"
 import {
   MessageCircle,
@@ -21,18 +21,17 @@ import {
   Hash,
 } from "lucide-react"
 import type { Screenshot } from "./video-section"
+// Hybrid AI panel (on-device Gemini Nano → Firebase AI Logic cloud).
+// Replaces the old /api/gemini + user-API-key chat for the Chat tab,
+// AND backs the Summary/Flashcards generators below.
+import { HybridChat } from "./hybrid-chat"
+import {
+  hybridGenerate,
+  hybridGenerateStream,
+  type InferenceSource,
+} from "@/lib/firebase/ai"
 
 type AssistantMode = "chat" | "flashcards" | "summary"
-type AIProvider = "openai" | "gemini" | "groq"
-
-interface Message {
-  id: string
-  type: "user" | "assistant"
-  content: string
-  timestamp: Date
-  referencedNotes?: Screenshot[]
-  isLoading?: boolean
-}
 
 interface Flashcard {
   id: string
@@ -41,11 +40,69 @@ interface Flashcard {
 }
 
 interface AIAssistantProps {
+  /**
+   * Kept for backwards-compat with the parent `Learn` page. The old
+   * API-key dialog used it to open the Settings modal when the user
+   * hadn't configured a provider key yet. The dialog is gone (all
+   * AI calls now go through Firebase AI Logic — no user key), so
+   * this prop is unused by the component itself.
+   */
   setShowSettings: (show: boolean) => void
   screenshots: Screenshot[]
   videoId: string
   onTimestampClick?: (timeInSeconds: number) => void
   transcript: any[] | null
+}
+
+// Wrap a one-shot hybrid AI call with retry + exponential backoff.
+// Firebase AI Logic cloud occasionally returns transient 5xx / timeout
+// errors — one retry is almost always enough to recover. 3 attempts
+// matches the chat tab's retry policy inside <HybridChat>.
+async function hybridGenerateWithRetry(
+  args: Parameters<typeof hybridGenerate>[0],
+  maxAttempts = 3,
+): Promise<{ text: string; source: InferenceSource }> {
+  let lastErr: unknown = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await hybridGenerate(args)
+    } catch (err) {
+      lastErr = err
+      if (attempt === maxAttempts) break
+      const backoffMs = 500 * Math.pow(2, attempt - 1)
+      await new Promise((r) => setTimeout(r, backoffMs))
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
+}
+
+// Same retry policy for the streaming variant. Note we only retry on
+// errors BEFORE the first chunk arrives — once tokens have started
+// streaming we don't restart (that would duplicate output).
+async function hybridGenerateStreamWithRetry(
+  args: Parameters<typeof hybridGenerateStream>[0],
+  maxAttempts = 3,
+): Promise<{ text: string; source: InferenceSource }> {
+  let lastErr: unknown = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let sawChunk = false
+    const wrappedOnChunk = args.onChunk
+      ? (chunk: string, source: InferenceSource) => {
+          sawChunk = true
+          args.onChunk!(chunk, source)
+        }
+      : undefined
+    try {
+      return await hybridGenerateStream({ ...args, onChunk: wrappedOnChunk })
+    } catch (err) {
+      lastErr = err
+      if (sawChunk) break // don't retry mid-stream
+      if (attempt === maxAttempts) break
+      const backoffMs = 500 * Math.pow(2, attempt - 1)
+      await new Promise((r) => setTimeout(r, backoffMs))
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
 }
 
 const mockFlashcards: Flashcard[] = [
@@ -66,28 +123,27 @@ const mockFlashcards: Flashcard[] = [
   },
 ]
 
-export function AIAssistant({ setShowSettings, screenshots, videoId, onTimestampClick, transcript }: AIAssistantProps) {
+export function AIAssistant({ screenshots, videoId, onTimestampClick, transcript }: AIAssistantProps) {
   const { toast } = useToast()
   const [mode, setMode] = useState<AssistantMode>("chat")
-  const [provider, setProvider] = useState<AIProvider>("gemini")
-  const [messages, setMessages] = useState<Message[]>([])
-  const [inputValue, setInputValue] = useState("")
-  const [currentFlashcard, setCurrentFlashcard] = useState(0) 
+  const [currentFlashcard, setCurrentFlashcard] = useState(0)
   const [showAnswer, setShowAnswer] = useState(false)
-  const [showApiKeyDialog, setShowApiKeyDialog] = useState(false)
-  const [missingProvider, setMissingProvider] = useState<AIProvider | null>(null)
-  const [isLoading, setIsLoading] = useState(false)
+  // Timestamp clicks disable auto-scroll so the user's manual jump
+  // isn't fought by the component scrolling back. Shared across the
+  // Summary and Flashcards markdown renderers (chat mode uses its
+  // own HybridChat, which handles scrolling internally).
   const [isUserScrolledUp, setIsUserScrolledUp] = useState(false)
   const [generatedSummary, setGeneratedSummary] = useState<string>("")
   const [summaryLoading, setSummaryLoading] = useState(false)
   const [generatedFlashcards, setGeneratedFlashcards] = useState<Flashcard[]>([])
   const [flashcardsLoading, setFlashcardsLoading] = useState(false)
-  const summaryContainerRef = useRef<HTMLDivElement>(null)
-  const messagesEndRef = useRef<HTMLDivElement>(null)
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const messagesContainerRef = useRef<HTMLDivElement>(null)
 
-  // Generate flashcards from transcript
+  const summaryContainerRef = useRef<HTMLDivElement>(null)
+
+  // Generate flashcards from transcript. Routes through Firebase AI
+  // Logic (`gemini-3.5-flash-lite` cloud). No user API key needed —
+  // App Check authenticates the request. Retries up to 3 times with
+  // exponential backoff before surfacing an error.
   const generateFlashcards = async () => {
     if (!transcript || transcript.length === 0) {
       toast({
@@ -98,152 +154,64 @@ export function AIAssistant({ setShowSettings, screenshots, videoId, onTimestamp
       return
     }
 
-    if (!checkApiKey(provider)) {
-      toast({
-        title: "API Key Required",
-        description: `Please set up your ${provider.toUpperCase()} API key in settings to generate flashcards.`,
-        variant: "destructive",
-      })
-      setMissingProvider(provider)
-      setShowApiKeyDialog(true)
-      return
-    }
-
     setFlashcardsLoading(true)
-    
+    setGeneratedFlashcards([])
+    setCurrentFlashcard(0)
+
     try {
-      const savedKeys = localStorage.getItem("youtube-study-api-keys")
-      const apiKey = savedKeys ? JSON.parse(savedKeys)[provider] : null
+      const transcriptText = transcript
+        .map((seg: any) => `[${Math.floor(seg.start)}s] ${seg.text}`)
+        .join(" ")
 
-      const flashcardsPrompt = `You are StudyTube AI, a helpful learning assistant. Generate comprehensive study flashcards from this YouTube video based on the transcript.
+      const system = `You are an expert study-guide author. Produce 8–12 high-quality flashcards from the given video transcript.
 
-**Subtitles (with timestamps):**
-\`\`\`json
-${JSON.stringify(transcript)}
-\`\`\`
+Rules:
+- Output ONLY a JSON array of objects. No prose, no markdown fences.
+- Each object MUST have exactly these keys: "id" (string), "question" (string), "answer" (string).
+- Questions should test understanding, not just recall.
+- Answers should be 1–3 sentences, in markdown. Include at least one clickable timestamp link per card when possible, formatted as [MM:SS](?v=${videoId}&t=SECONDS).
+- Prefer concepts that appear repeatedly or build on each other.`
 
-**Video ID:** ${videoId}
+      const prompt = `Generate flashcards from this transcript:\n\n${transcriptText}`
 
-**INSTRUCTIONS:**
-
-Generate a well-structured JSON array of flashcards with the following requirements:
-
-## Flashcard Structure:
-Each flashcard should have:
-* **id:** Unique identifier (string)
-* **question:** Clear, focused study question
-* **answer:** Detailed answer with markdown formatting and timestamp references
-
-## Content Guidelines:
-1. **Comprehensive Coverage:** Create 8-12 flashcards covering all major concepts
-2. **Question Types:** Include definition, explanation, example, and application questions
-3. **Progressive Difficulty:** Start with basic concepts, progress to advanced
-4. **Clear Questions:** Each question should test one specific concept
-5. **Detailed Answers:** Provide thorough explanations with context
-6. **Timestamp References:** Include clickable timestamp links in answers
-
-## Answer Format Requirements:
-* Use markdown formatting for emphasis (**bold**, *italic*)
-* Include timestamp links using format: [SECONDS](?v=${videoId}&t=SECONDS)
-* Add "Reference: [timestamp](?v=${videoId}&t=SECONDS)" at the end of each answer
-* Use bullet points for multi-part answers
-* Include examples when relevant
-
-## Example Output Format:
-\`\`\`json
-[
-  {
-    "id": "1",
-    "question": "What is React Hooks and why were they introduced?",
-    "answer": "**React Hooks** are functions that let you use state and other React features in functional components. They were introduced to solve several problems:\\n\\n* **Code Reuse:** Allow sharing stateful logic between components\\n* **Component Simplification:** Eliminate the need for class components in many cases\\n* **Better Testing:** Make components easier to test and reason about\\n\\nHooks provide a more direct API to React concepts like state, lifecycle, and context.\\n\\nReference: [120](?v=${videoId}&t=120)"
-  },
-  {
-    "id": "2", 
-    "question": "How do you use the useState Hook?",
-    "answer": "The **useState Hook** allows you to add state to functional components:\\n\\n\`\`\`javascript\\nconst [state, setState] = useState(initialValue);\\n\`\`\`\\n\\n* **state** - current state value\\n* **setState** - function to update the state\\n* **initialValue** - the initial state value\\n\\nExample: \`const [count, setCount] = useState(0);\`\\n\\nReference: [245](?v=${videoId}&t=245)"
-  }
-]
-\`\`\`
-
-Generate comprehensive flashcards that students can use for effective studying and review. Focus on the most important concepts and include practical examples with timestamp references.`
-
-      const response = await fetch("/api/gemini", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({ 
-          text: flashcardsPrompt,
-          videoId: videoId,
-          provider: provider,
-          transcript: transcript,
-          context: null
-        }),
+      const { text } = await hybridGenerateWithRetry({
+        prompt,
+        systemInstruction: system,
       })
 
-      if (!response.ok) {
-        throw new Error("Failed to generate flashcards")
+      // Strip any accidental code-fence wrapping the model added.
+      let clean = text.trim()
+      if (clean.startsWith("```json")) clean = clean.replace(/^```json\s*/, "")
+      else if (clean.startsWith("```")) clean = clean.replace(/^```\s*/, "")
+      if (clean.endsWith("```")) clean = clean.replace(/\s*```$/, "")
+
+      const parsed = JSON.parse(clean) as Flashcard[]
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        throw new Error("Model returned no flashcards")
       }
-
-      if (!response.body) {
-        throw new Error("No response received")
-      }
-
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let result = ""
-
-      while (true) {
-        const { value, done } = await reader.read()
-        if (done) break
-
-        result += decoder.decode(value)
-      }
-
-      // Parse the JSON response to extract flashcards
-      try {
-        // Clean up the response - remove any markdown code block wrapper
-        let cleanResult = result.trim()
-        if (cleanResult.startsWith('```json')) {
-          cleanResult = cleanResult.replace(/^```json\s*/, '').replace(/\s*```$/, '')
-        } else if (cleanResult.startsWith('```')) {
-          cleanResult = cleanResult.replace(/^```\s*/, '').replace(/\s*```$/, '')
-        }
-
-        const flashcardsData = JSON.parse(cleanResult)
-        
-        if (Array.isArray(flashcardsData) && flashcardsData.length > 0) {
-          setGeneratedFlashcards(flashcardsData)
-          setCurrentFlashcard(0) // Reset to first card
-          toast({
-            title: "Flashcards Generated",
-            description: `${flashcardsData.length} study flashcards have been created successfully!`,
-          })
-        } else {
-          throw new Error("Invalid flashcards format received")
-        }
-      } catch (parseError) {
-        console.error("Error parsing flashcards JSON:", parseError)
-        console.log("Raw response:", result)
-        toast({
-          title: "Parsing Error",
-          description: "Failed to parse flashcards. Please try again.",
-          variant: "destructive",
-        })
-      }
-
+      setGeneratedFlashcards(parsed)
+      toast({
+        title: "Flashcards Generated",
+        description: `${parsed.length} cards ready to review.`,
+      })
     } catch (error) {
       console.error("Error generating flashcards:", error)
       toast({
         title: "Flashcards Error",
-        description: "Failed to generate flashcards. Please try again.",
+        description:
+          error instanceof Error ? error.message : "Failed to generate flashcards.",
         variant: "destructive",
       })
     } finally {
       setFlashcardsLoading(false)
     }
   }
+
+  // Generate the video summary. Routes through Firebase AI Logic
+  // (`gemini-3.5-flash-lite` cloud). Streams tokens as they arrive so
+  // the user sees partial output while the rest is still generating.
+  // Retries up to 3 times with exponential backoff on pre-stream
+  // errors.
   const generateSummary = async () => {
     if (!transcript || transcript.length === 0) {
       toast({
@@ -254,135 +222,44 @@ Generate comprehensive flashcards that students can use for effective studying a
       return
     }
 
-    if (!checkApiKey(provider)) {
-      toast({
-        title: "API Key Required",
-        description: `Please set up your ${provider.toUpperCase()} API key in settings to generate summary.`,
-        variant: "destructive",
-      })
-      setMissingProvider(provider)
-      setShowApiKeyDialog(true)
-      return
-    }
-
     setSummaryLoading(true)
-    
+    setGeneratedSummary("")
+
     try {
-      const savedKeys = localStorage.getItem("youtube-study-api-keys")
-      const apiKey = savedKeys ? JSON.parse(savedKeys)[provider] : null
+      const transcriptText = transcript
+        .map((seg: any) => `[${Math.floor(seg.start)}s] ${seg.text}`)
+        .join(" ")
 
-      const summaryPrompt = `You are StudyTube AI, a helpful learning assistant. Generate a comprehensive summary of this YouTube video based on the transcript.
+      const system = `You are a careful study-notes writer. Summarize the given video transcript into clean, well-structured markdown.
 
-**Subtitles (with timestamps):**
-\`\`\`json
-${JSON.stringify(transcript)}
-\`\`\`
+Rules:
+- Use H2 (##) section headings that match the structure of the video.
+- Under each heading, 3–6 bullet points capturing the key ideas.
+- End EVERY bullet point with a clickable timestamp link to the moment it discusses, formatted exactly as [MM:SS](?v=${videoId}&t=SECONDS). The SECONDS value must be the integer second from the transcript marker.
+- Be faithful to the transcript. Don't invent facts, examples, or numbers.
+- No preamble, no outro — start directly with the first H2.`
 
-**Video ID:** ${videoId}
+      const prompt = `Summarize this transcript:\n\n${transcriptText}`
 
-**INSTRUCTIONS:**
-
-Generate a well-structured markdown summary with the following requirements:
-
-## Summary Structure:
-* **Title (# heading):** Create an engaging title for the video content
-* **Overview (## heading):** Brief 2-3 sentence overview of the main topic  
-* **Key Topics (## headings):** Organize content into main sections with subheadings (### for subsections)
-* **Important Points:** Use bullet points (*) for key concepts
-* **Detailed Content:** Provide comprehensive explanations with examples
-* **Timestamps:** Include clickable timestamp links at the end of each paragraph/point
-
-## Timestamp Link Format:
-* **CRITICAL:** Use this exact format for timestamp links: [SECONDS](?v=${videoId}&t=SECONDS)
-* Always use exact second values from the subtitle timestamps
-* Place ONE timestamp link at the end of each paragraph/point
-* Use format like: "This concept is explained in detail [245](?v=${videoId}&t=245)."
-
-## Content Guidelines:
-1. **Comprehensive:** Cover all major topics discussed in detail
-2. **Well-organized:** Use proper markdown hierarchy (# ## ### ####)
-3. **Educational:** Focus on learning objectives and key takeaways
-4. **Timestamp-rich:** Include relevant timestamps for easy navigation
-5. **Detailed:** Provide sufficient detail for study purposes
-6. **Structured:** Use bullet points, numbered lists, and subheadings effectively
-
-## Example Format:
-\`\`\`markdown
-# Video Title Here
-
-## Overview
-Brief overview of what the video covers and main learning objectives [15](?v=${videoId}&t=15).
-
-## Main Topic 1
-Detailed explanation of the first major topic discussed in the video [45](?v=${videoId}&t=45).
-
-### Subtopic 1.1
-* **Key Point 1:** Detailed explanation with context [120](?v=${videoId}&t=120).
-* **Key Point 2:** Another important concept covered [185](?v=${videoId}&t=185).
-
-### Subtopic 1.2
-Further details and examples provided in this section [245](?v=${videoId}&t=245).
-
-## Main Topic 2
-Discussion of the second major theme [320](?v=${videoId}&t=320).
-
-## Key Takeaways
-* Summary point 1 [450](?v=${videoId}&t=450)
-* Summary point 2 [480](?v=${videoId}&t=480)
-\`\`\`
-
-Generate a complete summary that students can use for studying and quick reference with rich timestamp navigation.`
-
-      const response = await fetch("/api/gemini", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${apiKey}`,
+      await hybridGenerateStreamWithRetry({
+        prompt,
+        systemInstruction: system,
+        onChunk: (chunk) => {
+          setGeneratedSummary((prev) => prev + chunk)
+          // Auto-scroll to newest content unless the user has scrolled
+          // up to re-read something earlier.
+          if (!isUserScrolledUp && summaryContainerRef.current) {
+            summaryContainerRef.current.scrollTop =
+              summaryContainerRef.current.scrollHeight
+          }
         },
-        body: JSON.stringify({ 
-          text: summaryPrompt,
-          videoId: videoId,
-          provider: provider,
-          transcript: transcript,
-          context: null
-        }),
       })
-
-      if (!response.ok) {
-        throw new Error("Failed to generate summary")
-      }
-
-      if (!response.body) {
-        throw new Error("No response received")
-      }
-
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let result = ""
-
-      while (true) {
-        const { value, done } = await reader.read()
-        if (done) break
-
-        result += decoder.decode(value)
-        setGeneratedSummary(result) // This will cause real-time streaming updates
-        
-        // Auto-scroll to bottom during summary generation
-        if (summaryContainerRef.current) {
-          summaryContainerRef.current.scrollTop = summaryContainerRef.current.scrollHeight
-        }
-      }
-
-      toast({
-        title: "Summary Generated",
-        description: "Video summary has been created successfully!",
-      })
-
     } catch (error) {
       console.error("Error generating summary:", error)
       toast({
         title: "Summary Error",
-        description: "Failed to generate summary. Please try again.",
+        description:
+          error instanceof Error ? error.message : "Failed to generate summary.",
         variant: "destructive",
       })
     } finally {
@@ -404,320 +281,24 @@ Generate a complete summary that students can use for studying and quick referen
     }
   }, [mode, transcript])
 
-  // Reset summary and flashcards when video changes
+  // Reset summary and flashcards when video changes.
   useEffect(() => {
     setGeneratedSummary("")
     setGeneratedFlashcards([])
     setCurrentFlashcard(0)
   }, [videoId])
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" })
-  }
+  // (chat mode scroll tracking + textarea autosizing used to live
+  // here — that was all tied to the custom chat UI, which has been
+  // replaced by <HybridChat>. HybridChat owns its own scroll/input
+  // handling.)
 
-  // Auto-scroll to bottom for any new message, unless user has scrolled up
-  useEffect(() => {
-    if (!isUserScrolledUp) {
-      scrollToBottom();
-    }
-  }, [messages, isUserScrolledUp]);
-
-  // Handle scroll event to detect if user scrolled up during streaming
-  useEffect(() => {
-    const messagesContainer = messagesContainerRef.current
-    if (!messagesContainer) return
-
-    let lastScrollTop = messagesContainer.scrollTop
-
-    const handleScroll = () => {
-      const currentScrollTop = messagesContainer.scrollTop
-      
-      // If user scrolled up during streaming, stop auto-scroll
-      if (isLoading && currentScrollTop < lastScrollTop) {
-        setIsUserScrolledUp(true)
-      }
-      
-      lastScrollTop = currentScrollTop
-    }
-
-    messagesContainer.addEventListener('scroll', handleScroll, { passive: true })
-    
-    return () => {
-      messagesContainer.removeEventListener('scroll', handleScroll)
-    }
-  }, [isLoading])
-
-  const adjustTextareaHeight = () => {
-    const textarea = textareaRef.current
-    if (textarea) {
-      textarea.style.height = "auto"
-      const scrollHeight = textarea.scrollHeight
-      const maxHeight = 4 * 24 // 4 lines * 24px line height
-      textarea.style.height = Math.min(scrollHeight, maxHeight) + "px"
-    }
-  }
-
-  useEffect(() => {
-    adjustTextareaHeight()
-  }, [inputValue])
-
-  const checkApiKey = (provider: AIProvider): boolean => {
-    const savedKeys = localStorage.getItem("youtube-study-api-keys")
-    if (savedKeys) {
-      const keys = JSON.parse(savedKeys)
-      return !!keys[provider]
-    }
-    return false
-  }
-
-  const parseNoteReferences = (text: string): { enhancedPrompt: string; referencedNotes: Screenshot[] } => {
-    const noteRegex = /@note(\d+)/g
-    const matches = [...text.matchAll(noteRegex)]
-    const referencedNotes: Screenshot[] = []
-    let enhancedPrompt = text
-
-    matches.forEach((match) => {
-      const noteNumber = Number.parseInt(match[1])
-      const noteIndex = noteNumber - 1
-      if (noteIndex >= 0 && noteIndex < screenshots.length) {
-        referencedNotes.push(screenshots[noteIndex])
-      }
-    })
-
-    if (referencedNotes.length > 0) {
-      let contextText = "\n\n[Context from referenced notes:\n"
-      referencedNotes.forEach((note, index) => {
-        const noteNumber = screenshots.findIndex((s) => s.id === note.id) + 1
-        contextText += `Note ${noteNumber} (${note.timestamp}): ${note.description}\n`
-      })
-      contextText += "]\n"
-
-      const cleanText = text.replace(noteRegex, (match, number) => {
-        const noteIndex = Number.parseInt(number) - 1
-        if (noteIndex >= 0 && noteIndex < screenshots.length) {
-          return `note ${number} (${screenshots[noteIndex].timestamp})`
-        }
-        return match
-      })
-
-      enhancedPrompt = cleanText + contextText
-    }
-
-    return { enhancedPrompt, referencedNotes }
-  }
-
-  const handleSendMessage = async () => {
-    if (!inputValue.trim() || isLoading) return
-
-    if (!checkApiKey(provider)) {
-      toast({
-        title: "API Key Required",
-        description: `Please set up your ${provider.toUpperCase()} API key in settings to use the AI assistant.`,
-        variant: "destructive",
-      })
-      setMissingProvider(provider)
-      setShowApiKeyDialog(true)
-      return
-    }
-
-    // Check if transcript is available
-    if (transcript === null) {
-      toast({
-        title: "Transcript Loading",
-        description: "Please wait for the video transcript to load before asking questions.",
-        variant: "destructive",
-      })
-      return
-    }
-
-    // Check if transcript failed to load
-    if (transcript.length === 0) {
-      toast({
-        title: "Transcript Unavailable",
-        description: "Video transcript could not be loaded. You can still ask general questions.",
-        variant: "destructive",
-      })
-      // Allow to continue even without transcript for general questions
-    }
-
-    const { enhancedPrompt, referencedNotes } = parseNoteReferences(inputValue)
-
-    // Get the user's API key from localStorage
-    const savedKeys = localStorage.getItem("youtube-study-api-keys")
-    const apiKey = savedKeys ? JSON.parse(savedKeys)[provider] : null
-
-    const userMessage: Message = {
-      id: Date.now().toString(),
-      type: "user",
-      content: inputValue.replace(/@note(\d+)/g, (match, number) => {
-        const noteIndex = Number.parseInt(number) - 1
-        if (noteIndex >= 0 && noteIndex < screenshots.length) {
-          return `note ${number} (${screenshots[noteIndex].timestamp})`
-        }
-        return match
-      }),
-      timestamp: new Date(),
-      referencedNotes,
-    }
-
-
-    setInputValue("")
-    setMessages((prev) => [...prev, userMessage])
-    setIsUserScrolledUp(false) // Resume auto-scroll for this new user message
-
-    const assistantMessageId = (Date.now() + 1).toString()
-    const loadingMessage: Message = {
-      id: assistantMessageId,
-      type: "assistant",
-      content: "",
-      timestamp: new Date(),
-      isLoading: true
-    }
-    
-    setMessages((prev) => [...prev, loadingMessage])
-    setIsLoading(true)
-
-    try {
-      const response = await fetch("/api/gemini", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${apiKey}`, // Pass user's API key in headers
-        },
-        body: JSON.stringify({ 
-          text: enhancedPrompt,
-          videoId: videoId,
-          provider: provider, // Tell the API which provider to use
-          transcript: transcript, // Send transcript data instead of fetching it
-          context: referencedNotes.length > 0 ? {
-            notes: referencedNotes.map(note => ({
-              timestamp: note.timestamp,
-              description: note.description
-            }))
-          } : null
-        }),
-      })
-
-      if (!response.ok) {
-        let errorMessage = "Failed to get response from AI"
-        
-        try {
-          const errorData = await response.json()
-          
-          // Handle different error response formats
-          if (errorData.error) {
-            errorMessage = errorData.error
-          } else if (errorData.details && Array.isArray(errorData.details)) {
-            // Handle Google API error format with details array
-            const detail = errorData.details.find((d: any) => d.message)
-            if (detail && detail.message) {
-              errorMessage = detail.message
-            }
-          } else if (errorData.message) {
-            errorMessage = errorData.message
-          }
-          
-          // Check for specific API key related errors
-          if (errorMessage.toLowerCase().includes('api key not valid') || 
-              errorMessage.toLowerCase().includes('invalid api key') ||
-              errorMessage.toLowerCase().includes('please pass a valid api key')) {
-            errorMessage = `Invalid ${provider.toUpperCase()} API key. Please check your API key in settings and make sure it's valid.`
-          }
-          
-        } catch {
-          // If we can't parse JSON, use status-based messages
-          if (response.status === 401) {
-            errorMessage = `Invalid ${provider.toUpperCase()} API key. Please check your API key in settings.`
-          } else if (response.status === 403) {
-            errorMessage = "Access denied. Please verify your API key permissions."
-          } else if (response.status === 429) {
-            errorMessage = "Rate limit exceeded. Please try again later."
-          } else if (response.status >= 500) {
-            errorMessage = "AI service is temporarily unavailable. Please try again."
-          }
-        }
-        
-        toast({
-          title: "API Error",
-          description: errorMessage,
-          variant: "destructive",
-        })
-        
-        throw new Error(errorMessage)
-      }
-
-      if (!response.body) {
-        const errorMsg = "No response received from AI service"
-        toast({
-          title: "Error",
-          description: errorMsg,
-          variant: "destructive",
-        })
-        throw new Error(errorMsg)
-      }
-
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let result = ""
-
-      while (true) {
-        const { value, done } = await reader.read()
-        if (done) break
-
-        result += decoder.decode(value)
-        
-        setMessages(prev => prev.map(msg => 
-          msg.id === assistantMessageId 
-            ? { ...msg, content: result, isLoading: false } 
-            : msg
-        ))
-        
-        // Do not auto-scroll during streaming/assistant messages
-      }
-    } catch (error) {
-      console.error("Error calling AI API:", error)
-      
-      // Check if this is an API key error that we've already handled
-      const isApiKeyError = error instanceof Error && (
-        error.message.toLowerCase().includes('invalid') && error.message.toLowerCase().includes('api key')
-      )
-      
-      // Only show additional toast if we haven't already shown an API key error
-      if (!isApiKeyError) {
-        // Handle network errors and other unexpected errors
-        let userFriendlyMessage = "Unable to connect to AI service. Please check your internet connection and try again."
-        
-        if (error instanceof TypeError && error.message.includes("fetch")) {
-          userFriendlyMessage = "Network error. Please check your internet connection."
-        } else if (error instanceof Error) {
-          // If we have a specific error message that's not generic, use it
-          if (!error.message.includes("Failed to get response") && 
-              !error.message.includes("No response received")) {
-            userFriendlyMessage = error.message
-          }
-        }
-        
-        toast({
-          title: "Connection Error",
-          description: userFriendlyMessage,
-          variant: "destructive",
-        })
-      }
-      
-      setMessages(prev => prev.map(msg => 
-        msg.id === assistantMessageId 
-          ? { 
-              ...msg, 
-              content: "⚠️ Sorry, there was an error processing your request. Please try again.", 
-              isLoading: false 
-            } 
-          : msg
-      ))
-    } finally {
-      setIsLoading(false)
-      // Don't reset scroll state - let user control it
-    }
-  }
+  // (Dead code removed Nov 2026: `parseNoteReferences` and
+  // `handleSendMessage` used to drive a custom chat UI that
+  // POST'd to `/api/gemini` with the user's own API key. That
+  // whole path is gone — chat mode now renders <HybridChat/>
+  // which calls Firebase AI Logic directly. @note mentions moved
+  // to HybridChat's `resolveNoteMentions`.)
 
   const nextFlashcard = () => {
     const flashcardsToUse = generatedFlashcards.length > 0 ? generatedFlashcards : mockFlashcards
@@ -729,19 +310,6 @@ Generate a complete summary that students can use for studying and quick referen
     const flashcardsToUse = generatedFlashcards.length > 0 ? generatedFlashcards : mockFlashcards
     setCurrentFlashcard((prev) => (prev - 1 + flashcardsToUse.length) % flashcardsToUse.length)
     setShowAnswer(false)
-  }
-
-  const handleKeyPress = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault()
-      handleSendMessage()
-    }
-  }
-
-  const insertNoteReference = (noteIndex: number) => {
-    const noteRef = `@note${noteIndex + 1} `
-    setInputValue((prev) => prev + noteRef)
-    textareaRef.current?.focus()
   }
 
   const handleTimestampClick = (timestamp: number) => {
@@ -791,7 +359,32 @@ Generate a complete summary that students can use for studying and quick referen
     }
     
     console.log('Cleaned content preview:', cleanContent.substring(0, 200));
-    
+
+    // Defensively make bare bracketed timestamps clickable. The model
+    // sometimes drops in `[2:35]`, `[0:00–1:06]`, `[8:11 — 9:16]`, or
+    // `[1:02:30]` tokens in prose even though the prompt directs it to
+    // emit proper `[SECONDS](?v=…&t=…)` links at the end of each point.
+    // Convert those bare tokens into links that match the existing `a`
+    // renderer below, preserving the original visible text so a range
+    // still reads as a range to the student. We SEEK to the START of
+    // the range. This runs BEFORE ReactMarkdown so proper markdown
+    // links already in `[SECONDS](?v=...)` form are untouched (their
+    // bracket content is numeric-only with no colon → regex skips them).
+    const BARE_TIMESTAMP_RE =
+      /\[(\d{1,2}(?::\d{2}){1,2})(?:\s*[–—-]\s*\d{1,2}(?::\d{2}){1,2})?\]/g;
+    const toSeconds = (ts: string): number => {
+      const parts = ts.trim().split(":").map((p) => parseInt(p, 10));
+      if (parts.some((n) => Number.isNaN(n))) return 0;
+      if (parts.length === 2) return parts[0] * 60 + parts[1];
+      if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+      return 0;
+    };
+    cleanContent = cleanContent.replace(BARE_TIMESTAMP_RE, (match, start: string) => {
+      const seconds = toSeconds(start);
+      const inner = match.slice(1, -1); // strip the surrounding brackets
+      return `[${inner}](?v=${videoId}&t=${seconds})`;
+    });
+
     // Custom components for ReactMarkdown
     const components = {
       // Custom link renderer for timestamp links
@@ -805,10 +398,24 @@ Generate a complete summary that students can use for studying and quick referen
         if (timestampMatch) {
           const videoId = timestampMatch[1];
           const seconds = Math.floor(parseFloat(timestampMatch[2])); // Convert to integer seconds
-          const displayTime = formatTimestamp(seconds); 
-          
-          console.log('Timestamp link found:', { href, children, videoId, seconds, displayTime });
-          
+          const displayTime = formatTimestamp(seconds);
+
+          // The link's visible text (`children`) can be one of two things:
+          //   1. A pretty timestamp we injected from a bare bracket token
+          //      (e.g. "0:00–1:06" or "8:11" — always contains a colon).
+          //   2. The raw SECONDS number the prompt told the model to use
+          //      (e.g. "569.16" — no colon). This looks ugly; we replace
+          //      it with the formatted `displayTime`.
+          const childText =
+            typeof children === "string"
+              ? children
+              : Array.isArray(children)
+              ? children.join("")
+              : "";
+          const prettyChildren = childText.includes(":") ? childText : displayTime;
+
+          console.log('Timestamp link found:', { href, children, videoId, seconds, displayTime, prettyChildren });
+
           return (
             <button
               onClick={(e) => {
@@ -821,7 +428,7 @@ Generate a complete summary that students can use for studying and quick referen
               title={`Jump to ${displayTime}`}
               type="button"
             >
-              {displayTime}
+              {prettyChildren}
             </button>
           );
         }
@@ -930,177 +537,30 @@ Generate a complete summary that students can use for studying and quick referen
 
       {/* Content Area */}
       <div className="flex-1 overflow-hidden">
-        {mode === "chat" && (
-          <div className="flex flex-col h-full">
-            {/* Messages */}
-            <div ref={messagesContainerRef} className="flex-1 overflow-y-auto p-4 space-y-4">
-              {messages.length === 0 && (
-                <div className="text-center text-muted-foreground space-y-4 mt-8">
-                  <MessageCircle className="w-12 h-12 mx-auto opacity-50" />
-                  <div>
-                    <h3 className="font-medium mb-2">AI Study Assistant</h3>
-                    {transcript === null ? (
-                      <p className="text-sm mb-4 text-yellow-600 dark:text-yellow-400">
-                        Loading video transcript... Please wait before asking questions.
-                      </p>
-                    ) : transcript.length === 0 ? (
-                      <p className="text-sm mb-4 text-orange-600 dark:text-orange-400">
-                        Video transcript could not be loaded. You can still ask general questions.
-                      </p>
-                    ) : (
-                      <p className="text-sm mb-4">
-                        Ask questions about the video content or reference specific study notes using @note1, @note2, etc.
-                      </p>
-                    )}
-                    {screenshots.length > 0 && (
-                      <div className="space-y-2">
-                        <p className="text-xs font-medium">Available Notes:</p>
-                        <div className="flex flex-wrap gap-1 justify-center">
-                          {screenshots.slice(0, 6).map((note, index) => (
-                            <Button
-                              key={note.id}
-                              variant="outline"
-                              size="sm"
-                              onClick={() => insertNoteReference(index)}
-                              className="text-xs h-6"
-                            >
-                              @note{index + 1} ({note.timestamp})
-                            </Button>
-                          ))}
-                          {screenshots.length > 6 && (
-                            <span className="text-xs text-muted-foreground">+{screenshots.length - 6} more</span>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
+        {/*
+          HybridChat is ALWAYS mounted (just hidden with CSS when
+          another tab is active) instead of rendered conditionally.
+          Why: conditional rendering unmounts the component on tab
+          switch, which (a) tears down its React state so the input
+          text / scroll position reset, and (b) triggers the
+          abort-on-unmount cleanup that cancels any in-flight
+          streaming reply mid-token. Flashcards and Summary dodge
+          this because their state lives in this parent — chat's
+          state lives inside HybridChat itself.
 
-              {messages.map((message) => (
-                <div key={message.id} className={`flex ${message.type === "user" ? "justify-end" : "justify-start"}`}>
-                  <div
-                    className={`max-w-[80%] p-3 rounded-lg ${
-                      message.type === "user" ? "bg-emerald-600 text-white" : "bg-muted text-muted-foreground"
-                    }`}
-                  >
-                    <div className="text-sm">
-                      {message.isLoading ? (
-                        <div className="flex items-center space-x-2">
-                          <div className="w-2 h-2 rounded-full bg-muted-foreground animate-pulse"></div>
-                          <div className="w-2 h-2 rounded-full bg-muted-foreground animate-pulse delay-100"></div>
-                          <div className="w-2 h-2 rounded-full bg-muted-foreground animate-pulse delay-200"></div>
-                          <span className="text-xs text-muted-foreground">Thinking...</span>
-                        </div>
-                      ) : message.content ? (
-                        renderMessageContent(message.content)
-                      ) : null}
-                    </div>
-                    {message.referencedNotes && message.referencedNotes.length > 0 && (
-                      <div className="mt-2 pt-2 border-t border-border/20">
-                        <div className="text-xs opacity-70 mb-1">Referenced Notes:</div>
-                        <div className="space-y-1">
-                          {message.referencedNotes.map((note) => {
-                            const noteNumber = screenshots.findIndex((s) => s.id === note.id) + 1
-                            return (
-                              <div key={note.id} className="text-xs bg-background/20 p-1 rounded">
-                                @note{noteNumber} ({note.timestamp})
-                              </div>
-                            )
-                          })}
-                        </div>
-                      </div>
-                    )}
-                    <p className={`text-xs mt-1 opacity-70`}>{message.timestamp.toLocaleTimeString()}</p>
-                  </div>
-                </div>
-              ))}
-              
-              <div ref={messagesEndRef} />
-            </div>
-
-            {/* Input Area */}
-            <div className="p-4 border-t border-border space-y-3">
-              {/* Quick Note References */}
-              {screenshots.length > 0 && (
-                <div className="flex items-center space-x-2 overflow-x-auto pb-2">
-                  <Hash className="w-4 h-4 text-muted-foreground shrink-0" />
-                  <div className="flex space-x-1">
-                    {screenshots.slice(0, 8).map((note, index) => (
-                      <Button
-                        key={note.id}
-                        variant="outline"
-                        size="sm"
-                        onClick={() => insertNoteReference(index)}
-                        className="text-xs h-6 shrink-0"
-                      >
-                        @note{index + 1}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Action Buttons */}
-              <div className="flex items-center justify-between">
-                <div className="flex space-x-2">
-                  <Button variant="outline" size="sm" className="flex items-center space-x-1">
-                    <Paperclip className="w-4 h-4" />
-                    <span>Document</span>
-                  </Button>
-                  <Button variant="outline" size="sm" className="flex items-center space-x-1">
-                    <ImageIcon className="w-4 h-4" />
-                    <span>Image</span>
-                  </Button>
-                </div>
-
-                <Select value={provider} onValueChange={(value: AIProvider) => setProvider(value)}>
-                  <SelectTrigger className="w-32">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="openai">OpenAI</SelectItem>
-                    <SelectItem value="gemini">Gemini</SelectItem>
-                    <SelectItem value="groq">Groq</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {/* Message Input */}
-              <div className="flex items-end space-x-2">
-                <div className="flex-1 relative">
-                  <Textarea
-                    ref={textareaRef}
-                    placeholder={
-                      transcript === null 
-                        ? "Loading transcript..." 
-                        : "Ask about the video or reference notes with @note1, @note2..."
-                    }
-                    value={inputValue}
-                    onChange={(e) => setInputValue(e.target.value)}
-                    onKeyPress={handleKeyPress}
-                    className="min-h-[40px] max-h-[96px] resize-none pr-12"
-                    rows={1}
-                    disabled={isLoading || transcript === null}
-                  />
-                </div>
-                <Button 
-                  onClick={handleSendMessage} 
-                  disabled={!inputValue.trim() || isLoading || transcript === null} 
-                  size="icon" 
-                  className="shrink-0"
-                  title={transcript === null ? "Waiting for transcript to load..." : "Send message"}
-                >
-                  {isLoading ? (
-                    <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  ) : (
-                    <Send className="w-4 h-4" />
-                  )}
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
+          Hidden-but-mounted means streaming replies keep arriving
+          in the background while the user reads a flashcard, and
+          switching back to Chat finds the conversation exactly as
+          they left it.
+        */}
+        <div className={cn("h-full", mode === "chat" ? "" : "hidden")}>
+          <HybridChat
+            videoId={videoId}
+            transcript={transcript}
+            screenshots={screenshots}
+            onTimestampClick={onTimestampClick}
+          />
+        </div>
 
         {mode === "flashcards" && (
           <div className="flex flex-col h-full">
@@ -1124,16 +584,6 @@ Generate a complete summary that students can use for studying and quick referen
                   </p>
                 </div>
               </div>
-            ) : flashcardsLoading ? (
-              <div className="h-full flex items-center justify-center text-center p-4">
-                <div className="max-w-md">
-                  <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-emerald-600 mx-auto mb-4"></div>
-                  <h3 className="text-lg font-medium mb-2">Generating Flashcards</h3>
-                  <p className="text-sm text-muted-foreground">
-                    AI is analyzing the video transcript to create study flashcards...
-                  </p>
-                </div>
-              </div>
             ) : (
               <>
                 {/* Flashcard Header */}
@@ -1143,16 +593,15 @@ Generate a complete summary that students can use for studying and quick referen
                       <Brain className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
                       <h2 className="text-lg font-semibold">Study Flashcards</h2>
                     </div>
-                    {generatedFlashcards.length > 0 && (
-                      <Button 
-                        variant="outline" 
-                        size="sm" 
+                    {generatedFlashcards.length > 0 && !flashcardsLoading && (
+                      <Button
+                        variant="outline"
+                        size="sm"
                         onClick={() => {
                           setGeneratedFlashcards([])
                           setCurrentFlashcard(0)
                           generateFlashcards()
                         }}
-                        disabled={flashcardsLoading}
                       >
                         <RotateCcw className="w-4 h-4 mr-2" />
                         Regenerate
@@ -1163,7 +612,17 @@ Generate a complete summary that students can use for studying and quick referen
 
                 {/* Flashcard Content */}
                 <div className="flex-1 flex flex-col p-4">
-                  {generatedFlashcards.length === 0 ? (
+                  {flashcardsLoading ? (
+                    <div className="h-full flex items-center justify-center text-center">
+                      <div className="max-w-md">
+                        <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-emerald-600 mx-auto mb-4"></div>
+                        <h3 className="text-lg font-medium mb-2">Generating Flashcards</h3>
+                        <p className="text-sm text-muted-foreground">
+                          AI is analyzing the video transcript to create study flashcards...
+                        </p>
+                      </div>
+                    </div>
+                  ) : generatedFlashcards.length === 0 ? (
                     <div className="h-full flex items-center justify-center text-center">
                       <div className="max-w-md">
                         <Brain className="w-12 h-12 mx-auto mb-4 text-muted-foreground opacity-50" />
@@ -1183,12 +642,12 @@ Generate a complete summary that students can use for studying and quick referen
                         <Card className="w-full max-w-2xl p-6">
                           <div className="text-center space-y-4">
                             <div className="flex items-center justify-between">
-                              <div className="text-sm text-muted-foreground">
+                              <span className="text-sm text-muted-foreground">
                                 Card {currentFlashcard + 1} of {generatedFlashcards.length}
-                              </div>
-                              <div className="bg-emerald-100 dark:bg-emerald-900 text-emerald-700 dark:text-emerald-300 px-2 py-1 rounded text-xs font-medium">
+                              </span>
+                              <span className="bg-emerald-100 dark:bg-emerald-900 text-emerald-700 dark:text-emerald-300 px-2 py-1 rounded text-xs font-medium">
                                 AI Generated
-                              </div>
+                              </span>
                             </div>
 
                             <div className="min-h-[300px] flex items-center justify-center">
@@ -1318,9 +777,9 @@ Generate a complete summary that students can use for studying and quick referen
               <div className="animate-in fade-in duration-500">
                 <div className="flex items-center justify-between mb-4 pb-2 border-b border-border">
                   <h2 className="text-lg font-semibold">Video Summary</h2>
-                  <Button 
-                    variant="outline" 
-                    size="sm" 
+                  <Button
+                    variant="outline"
+                    size="sm"
                     onClick={() => {
                       setGeneratedSummary("")
                       generateSummary()
@@ -1354,33 +813,8 @@ Generate a complete summary that students can use for studying and quick referen
         )}
       </div>
 
-      {/* API Key Dialog */}
-      <Dialog open={showApiKeyDialog} onOpenChange={setShowApiKeyDialog}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>API Key Required</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4">
-            <p className="text-sm text-muted-foreground">
-              You need to set up your {missingProvider} API key to use this AI provider. Please go to Settings to add
-              your API key.
-            </p>
-            <div className="flex justify-end space-x-2">
-              <Button variant="outline" onClick={() => setShowApiKeyDialog(false)}>
-                Cancel
-              </Button>
-              <Button
-                onClick={() => {
-                  setShowApiKeyDialog(false)
-                  setShowSettings(true)
-                }}
-              >
-                Open Settings
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
+      {/* API Key Dialog removed — all AI calls now go through
+          Firebase AI Logic, no user-provided provider keys needed. */}
     </div>
   )
 }

@@ -1,5 +1,10 @@
-import { supabase } from "./supabase-config"
-
+// Backend-agnostic notes API.
+//
+// Set `NEXT_PUBLIC_DB_BACKEND` in `.env.local` to pick a backend:
+//   NEXT_PUBLIC_DB_BACKEND=firebase   → read from Firestore (default)
+//   NEXT_PUBLIC_DB_BACKEND=supabase   → read from Supabase
+//
+// Any other value (or unset) falls back to `firebase`.
 export interface Note {
     id: string
     videoId: string
@@ -10,18 +15,22 @@ export interface Note {
     createdAt: string
 }
 
-export async function getNotesByUserAndVideo(userEmail: string, videoId: string): Promise<Note[] | null> {
-    const { data, error } = await supabase
-        .from("notes")
-        .select("*")
-        .eq("user_id", userEmail)
-        .eq("videoId", videoId)
-        .order("timestampSeconds", { ascending: true });
+export type DbBackend = "firebase" | "supabase"
 
-    if (error) {
-        console.error("Error fetching notes:", error.message);
-        return null;
+export function getDbBackend(): DbBackend {
+    const raw = (process.env.NEXT_PUBLIC_DB_BACKEND ?? "firebase").toLowerCase()
+    return raw === "supabase" ? "supabase" : "firebase"
+}
+
+export async function getNotesByUserAndVideo(
+    userEmail: string,
+    videoId: string
+): Promise<Note[] | null> {
+    const backend = getDbBackend()
+    if (backend === "supabase") {
+        const { getNotesFromSupabase } = await import("./supabase/notes")
+        return getNotesFromSupabase(userEmail, videoId)
     }
-
-    return data as Note[];
+    const { getNotesFromFirestore } = await import("./firebase/notes")
+    return getNotesFromFirestore(userEmail, videoId)
 }

@@ -1,28 +1,62 @@
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
-# dependencies
+# Dependencies
 /node_modules
 
-# next.js
+# Next.js build outputs
 /.next/
 /out/
-
-# production
 /build
 
-# debug
+# Debug logs
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
+.pnp.*
 
-# env files
-.env*
-
-# vercel
-.vercel
-
-# typescript
+# TypeScript incremental build cache
 *.tsbuildinfo
 next-env.d.ts
+
+# Vercel
+.vercel
+
+# Editor / OS
+.DS_Store
+.idea
+.vscode/*
+!.vscode/extensions.json
+
+# ─────────────────────────────────────────────────────────────
+# SECRETS — never commit anything matching these patterns
+# ─────────────────────────────────────────────────────────────
+# Local environment files (Next inlines NEXT_PUBLIC_* at build time;
+# everything else is read at request time on the server).
 .env
+.env.*
+!.env.example
+
+# Firebase CLI credentials + emulator state.
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
+firestore-debug.log
+ui-debug.log
+.firebaserc
+
+# Service-account JSONs — these ARE secrets and must never be committed.
+# (The project has no reason to ship any, but if one is ever added by
+# mistake these globs catch the most common filenames.)
+*serviceAccount*.json
+*adminsdk*.json
+google-services.json
+GoogleService-Info.plist
+
+# Private keys / certs.
+*.pem
+*.key
+*.p12
+*.pfx
+*.cer
+*.crt

@@ -4,7 +4,7 @@ import { Inter } from "next/font/google"
 import "./globals.css"
 import { ThemeProvider } from "@/components/theme-provider"
 import { Toaster } from "@/components/toaster"
-import { CivicAuthProvider } from "@civic/auth-web3/nextjs"
+import { FirebaseAuthProvider } from "@/components/providers/firebase-auth-provider"
 
 const inter = Inter({ subsets: ["latin"] })
 
@@ -26,12 +26,12 @@ export default function RootLayout({
         <meta name="theme-color" content="#10b981" />
       </head>
       <body className={inter.className}>
-        <CivicAuthProvider>
+        <FirebaseAuthProvider>
           <ThemeProvider attribute="class" defaultTheme="dark" enableSystem disableTransitionOnChange>
             {children}
             <Toaster />
           </ThemeProvider>
-        </CivicAuthProvider>
+        </FirebaseAuthProvider>
       </body>
     </html>
   )
