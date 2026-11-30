@@ -56,8 +56,8 @@ follow you across devices.
 | Surface | What it does | Repo |
 |---|---|---|
 | 🌐 **Web app** (this repo) | Full-screen study mode: side-by-side player + notes + AI chat + PDF export | `./Studytube` |
-| 🧩 **Chrome extension** | Quick capture button inside YouTube, floating note panel, on-device Gemini Nano chat | [`Studytube-Extension`](../Studytube-Extension) |
-| 📱 **Android app** | Share a video from any app → watch + capture + hybrid AI chat → export PDF | [`StudyTube-App`](../StudyTube-App) |
+| 🧩 **Chrome extension** | Quick capture button inside YouTube, floating note panel, on-device Gemini Nano chat | [Install from Chrome Web Store](https://chromewebstore.google.com/detail/studytube/ahfimhcgkfkejfldhgcbainonpmngnph) · [Source](https://github.com/umeshSinghVerma/Studytube-Extension) |
+| 📱 **Android app** | Share a video from any app → watch + capture + hybrid AI chat → export PDF | [Source](https://github.com/umeshSinghVerma/StudyTube-Testing-App) |
 
 ---
 
@@ -328,7 +328,7 @@ licensing to be determined.
 **Built with ❤️ for students who learn from YouTube.**
 
 [🌐 Live Demo](https://studytube-beta.vercel.app) ·
-[🧩 Chrome Extension](../Studytube-Extension) ·
-[📱 Android App](../StudyTube-App)
+[🧩 Chrome Extension](https://chromewebstore.google.com/detail/studytube/ahfimhcgkfkejfldhgcbainonpmngnph) ·
+[📱 Android App](https://github.com/umeshSinghVerma/StudyTube-Testing-App)
 
 </div>
