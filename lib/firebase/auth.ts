@@ -1,22 +1,36 @@
 // Browser-side Google Sign-in via Firebase Auth.
 //
-// Strategy: try `signInWithPopup` first (nicer UX — no page reload), and
-// fall back to `signInWithRedirect` the moment the browser blocks the
-// popup. This covers the two failure modes we see in the wild:
+// Strategy depends on whether we're running on localhost or a deployed
+// origin:
 //
-//   - Strict popup blockers (Safari, some Chrome setups, incognito mode,
-//     ad-blocker extensions) → raises `auth/popup-blocked`.
-//   - Mobile browsers that just silently never open popups → raises
-//     `auth/popup-blocked` or `auth/operation-not-supported-in-this-environment`.
+//   - LOCALHOST (`localhost` / `127.0.0.1`): try `signInWithPopup` first.
+//     Popups give a nicer dev UX (no page reload), and Firebase special-
+//     cases localhost so the cross-origin cookie dance between the main
+//     window and the `firebaseapp.com` auth frame works.
+//
+//   - DEPLOYED (`*.vercel.app`, custom domains, anything else): skip
+//     popup entirely and use `signInWithRedirect`. Chrome's third-party
+//     cookie blocker (default since late 2024) treats the session
+//     cookies set on `<project>.firebaseapp.com` as third-party relative
+//     to the Vercel origin, so the popup "works" visually (Google shows
+//     the account picker, user clicks their account) but the auth state
+//     never gets handed back to the app → user looks like they signed
+//     in, then the UI still shows the "Sign in" button.
+//     See https://firebase.google.com/docs/auth/web/redirect-best-practices
+//
+// In both cases we ALSO fall back to redirect if popup raises
+// `auth/popup-blocked` (adblocker / Safari / strict corporate Chrome).
 //
 // After a redirect, control returns to the app and the provider's
-// `useEffect` calls `getRedirectResult()` to complete the sign-in.
+// `useEffect` calls `completeRedirectSignIn()` to pick up the result.
 import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
+  browserLocalPersistence,
+  setPersistence,
   onAuthStateChanged,
   signOut as fbSignOut,
   type Auth,
@@ -28,7 +42,26 @@ let _auth: Auth | null = null;
 export function getFirebaseAuth(): Auth {
   if (_auth) return _auth;
   _auth = getAuth(getFirebaseApp());
+  // Pin persistence to localStorage. This is the default — but being
+  // explicit means we don't silently inherit `inMemory` persistence
+  // in environments where IndexedDB is restricted (private-mode
+  // Safari, some embedded webviews), which would otherwise cause
+  // "signed in → reload page → signed out" bugs.
+  setPersistence(_auth, browserLocalPersistence).catch((err) =>
+    console.error("[auth] setPersistence failed:", err),
+  );
   return _auth;
+}
+
+/**
+ * Is this a "deployed" origin? True for anything that isn't localhost
+ * or 127.0.0.1 — i.e. anywhere Chrome's third-party cookie blocker
+ * will quietly break the popup flow against `firebaseapp.com`.
+ */
+function isDeployedOrigin(): boolean {
+  if (typeof window === "undefined") return true; // SSR → be safe
+  const host = window.location.hostname;
+  return host !== "localhost" && host !== "127.0.0.1" && host !== "[::1]";
 }
 
 /**
@@ -48,22 +81,28 @@ export async function signInWithGoogle(): Promise<FirebaseUser | null> {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: "select_account" });
 
+  // Deployed origins skip popup entirely — see file header for why.
+  // signInWithRedirect never returns to this call; the promise
+  // resolves after a full-page navigation to Google + back.
+  if (isDeployedOrigin()) {
+    console.info(
+      "[auth] deployed origin → using signInWithRedirect (bypasses 3rd-party cookie block)",
+    );
+    await signInWithRedirect(auth, provider);
+    return null;
+  }
+
+  // Localhost: try the nicer popup flow, redirect as a last resort.
   try {
     const result = await signInWithPopup(auth, provider);
     return result.user;
   } catch (err: unknown) {
-    // Narrow to the Firebase error shape without pulling in the type —
-    // the SDK's FirebaseError isn't exported from our import above.
     const code =
       err && typeof err === "object" && "code" in err
         ? String((err as { code: unknown }).code)
         : "";
 
     if (POPUP_UNAVAILABLE_CODES.has(code)) {
-      // Fall back to full-page redirect. This function navigates away
-      // and resolves AFTER the user comes back — we won't reach the
-      // `return` below in this call. The provider's `getRedirectResult`
-      // on next page load will complete the flow.
       console.info(
         "[auth] popup blocked (%s) — falling back to signInWithRedirect",
         code,
