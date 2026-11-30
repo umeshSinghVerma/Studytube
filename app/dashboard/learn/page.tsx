@@ -8,6 +8,10 @@ import { Header } from "@/components/header"
 import type { Screenshot } from "@/components/video-section"
 import { useUser } from "@/components/providers/firebase-auth-provider"
 import { getNotesByUserAndVideo } from "@/lib/get-notes"
+import {
+  fetchTranscriptViaExtension,
+  isExtensionAvailable,
+} from "@/lib/extension-bridge"
 
 export default function LearnPage() {
   const [showSettings, setShowSettings] = useState(false)
@@ -25,7 +29,17 @@ export default function LearnPage() {
   async function fetchTranscript(videoId: string) {
     // Prevent multiple fetches for the same video
     if (transcriptFetched) return
-    
+
+    // Strategy:
+    //   1. Try the server-side /api/transcript route first (fast when it
+    //      works, cached server-side across users).
+    //   2. YouTube blocks Vercel's datacenter IPs → the server often
+    //      returns 404. If the user has the StudyTube Chrome extension
+    //      installed, fall back to asking it to fetch the transcript —
+    //      the extension runs on the user's machine with a residential
+    //      IP that YouTube doesn't block.
+    //   3. If neither works, store [] so the UI can show a graceful
+    //      "no transcript available" state without blocking the video.
     try {
       const response = await fetch('/api/transcript', {
         method: 'POST',
@@ -34,20 +48,49 @@ export default function LearnPage() {
         },
         body: JSON.stringify({ videoId }),
       })
-      
+
       if (response.ok) {
         const data = await response.json()
         setTranscript(data.transcript)
-      } else {
-        console.error('Failed to fetch transcript')
-        setTranscript([]) // Set empty array as fallback
+        setTranscriptFetched(true)
+        return
       }
+      console.warn(
+        `[transcript] server route returned ${response.status} — trying extension fallback`
+      )
     } catch (error) {
-      console.error('Error fetching transcript:', error)
-      setTranscript([]) // Set empty array as fallback
-    } finally {
-      setTranscriptFetched(true)
+      console.warn('[transcript] server route threw — trying extension fallback', error)
     }
+
+    // Extension fallback. Only attempt if the extension has announced
+    // itself (prevents a 15s timeout for users without it installed).
+    if (isExtensionAvailable()) {
+      try {
+        console.info('[transcript] falling back to StudyTube extension bridge')
+        const segments = await fetchTranscriptViaExtension(videoId)
+        // Normalize to the shape the server returns so downstream code
+        // (ai-assistant.tsx, video-section.tsx) doesn't need to branch.
+        const normalized = segments.map((s) => ({
+          text: s.text,
+          start: String(s.start),
+          duration: String(s.duration),
+          dur: String(s.duration),
+        }))
+        setTranscript(normalized)
+        setTranscriptFetched(true)
+        return
+      } catch (err) {
+        console.error('[transcript] extension fallback also failed', err)
+      }
+    } else {
+      console.warn(
+        '[transcript] StudyTube extension not detected — install it to enable transcripts on Vercel. ' +
+          'See: https://chrome.google.com/webstore/detail/ahfimhcgkfkejfldhgcbainonpmngnph'
+      )
+    }
+
+    setTranscript([]) // Final fallback — let UI show empty state gracefully.
+    setTranscriptFetched(true)
   }
 
   async function getAllScreenshots(user: any, videoId: string) {
